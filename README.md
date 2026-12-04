@@ -49,6 +49,13 @@ It unifies two architectural breakthroughs:
                                              ▼
                                      Linear Projection
                                              │
+                                  ┌──────────┴──────────┐
+                                  ▼                     ▼
+                       Optional Unitary Drift   Optional Coherence Gate
+                       (Cyclic dim permutation) (Low-rank state filter)
+                                  │                     │
+                                  └──────────┬──────────┘
+                                             ▼
                                      Residual + SwiGLU
 ```
 
@@ -97,6 +104,16 @@ To prevent residual state drift and enforce selective, coherent memory updates:
   $$\mathcal{L}_{\mathrm{total}} = \mathcal{L}_{\mathrm{task}} + \lambda \cdot \mathbb{E}\left[|f \odot \Delta|\right]$$
   During validation and inference, pure cross-entropy is evaluated. Optimal weight is $\lambda = 10^{-4}$.
 - **Configurable Targets**: Write-gating can be applied to attention only (`--coherence_gate_targets attn`), MLP only (`mlp`), or both (`both`).
+
+### 6. Unitary Coordinate Drift (Subspace Symmetry Breaking)
+To prevent hidden representations from collapsing into degenerate coordinate subspaces across deep layer stacks:
+- **Zero-Parameter Cyclic Rolling**: Systematically rolls feature dimension coordinates before each sublayer and inverts the rotation upon exit using `torch.roll`:
+  $$\mathbf{x}_{\text{sublayer}} = \mathrm{roll}(\mathbf{x}, +s_l), \quad \Delta = \mathrm{Sublayer}(\mathrm{RMSNorm}(\mathbf{x}_{\text{sublayer}})), \quad \Delta = \mathrm{roll}(\Delta, -s_l)$$
+- **Shift Modes (`--unitary_drift_mode`)**:
+  - `head`: Shifts by $l \cdot d_{\text{head}} \pmod d$, aligning coordinate rotation with multi-head boundaries.
+  - `half_head`: Shifts by $l \cdot (d_{\text{head}} // 2) \pmod d$ for finer-grained inter-head mixing.
+  - `sublayer`: Staggers attention and MLP sublayers independently with distinct cyclic offsets ($2l \cdot \text{half\_dim}$ vs $(2l+1) \cdot \text{half\_dim}$).
+- **Zero Compute/Parameter Overhead**: Adds 0 learnable parameters and introduces negligible memory roll latency. Enabled via `--use_unitary_drift`.
 
 ---
 
