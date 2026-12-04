@@ -1,11 +1,11 @@
-# DyadicPush V2 (DyadicShelf LM): Hybrid Multi-Million Token Architecture
+# DyadicPush Next (DyadicShelf LM): Hybrid Multi-Million Token Architecture
 
 [![PyTorch](https://img.shields.io/badge/PyTorch-2.0+-ee4c2c.svg)](https://pytorch.org/)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 [![Context](https://img.shields.io/badge/Inference-Multi--Million%20Tokens-brightgreen.svg)]()
 [![Training](https://img.shields.io/badge/Training-8K%20Single--GPU-blueviolet.svg)]()
 
-**DyadicPush V2 (DyadicShelf LM)** is a hybrid language model architecture engineered to **train efficiently on 8K context on a single GPU** while enabling **multi-million token context retrieval during inference** with bounded memory.
+**DyadicPush Next (DyadicShelf LM)** is a hybrid language model architecture engineered to **train efficiently on 8K context on a single GPU** while enabling **multi-million token context retrieval during inference** with bounded memory.
 
 It unifies two architectural breakthroughs:
 1. **Local DyadicPush Engine ($O(T \log_2 T)$)**: Multi-scale forward geometric packet routing over exponential octave strides ($2^k$), coupled with causal 1D depthwise convolution and dense causal sliding-window attention for smooth local syntax.
