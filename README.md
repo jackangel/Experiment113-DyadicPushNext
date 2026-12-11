@@ -1,4 +1,4 @@
-# DyadicShelf LM (DyadicPush V2)
+# DyadicShelf LM (DyadicPush Next)
 
 A PyTorch hybrid language model architecture designed to train on consumer GPUs (e.g. 12 GB VRAM) with 2K–8K active sequence windows while scaling long-range context through chunked shelf retrieval and an external Host RAM / GPU-mirrored memory bank.
 
