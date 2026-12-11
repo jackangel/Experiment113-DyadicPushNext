@@ -26,12 +26,15 @@ Core Principles:
 """
 
 import math
+from contextlib import nullcontext
 from dataclasses import dataclass
-from typing import List, Optional, Tuple
+from typing import Dict, List, Optional, Tuple, Union
 
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
+
+from hierarchical_memory import HierarchicalMemorySublayer, SurprisalMemoryGate
 
 
 @dataclass
@@ -86,6 +89,33 @@ class DyadicShelfConfig:
     # Unitary Drift (Zero-parameter cyclic coordinate rolling to break subspace symmetry)
     use_unitary_drift: bool = False    # Zero-parameter cyclic dimension permutation to break subspace symmetry
     unitary_drift_mode: str = "head"   # "head" (shift by layer_idx * head_dim), "half_head" (layer_idx * (head_dim//2)), "sublayer" (staggered attn/mlp shifts)
+    # Cognitive Memory System (Abstract Thought Blackboard default; multi-tier modes supported)
+    use_hierarchical_memory: bool = False # Cognitive memory across layer depths
+    memory_mode: str = "thought"          # "thought" (Latent Thought Blackboard across all layers), "hierarchical", "hopfield", "holographic"
+    memory_detailed_layers: int = 0       # Number of lower layers allocated to Tier 1 (Holographic Episodic)
+    memory_abstract_layers: int = 6       # Number of upper layers allocated to Tier 3 (Latent Thought Blackboard)
+                                          # Remaining middle layers are allocated to Tier 2 (Modern Hopfield)
+    holo_n_plates: int = 256              # Tier 1: Holographic frequency plates count
+    holo_plate_dim: int = 64              # Tier 1: Dimension of holographic plates
+    hopfield_slots: int = 128             # Tier 2: Number of semantic attractor memory slots
+    hopfield_dim: int = 64                # Tier 2: Attractor key/value dimension
+    hopfield_beta: float = 12.0           # Tier 2: Inverse temperature for attractor retrieval
+    hopfield_div_weight: float = 0.01     # Tier 2: Slot diversity loss weight to prevent attractor collapse
+    thought_slots: int = 16               # Tier 3: Latent abstract thought vectors (blackboard)
+    thought_dim: int = 64                 # Tier 3: Thought representation dimension
+    thought_delib_steps: int = 2          # Tier 3: Deliberative thought refinement iterations per layer
+    thought_div_weight: float = 0.01      # Tier 3: Thought diversity loss weight
+    memory_gate_bias: float = 1.0         # Initial bias for surprisal gate (+1.0 starts ~73% open)
+    memory_loss_weight: float = 0.01      # Total scaling weight for auxiliary memory regularizers
+
+    # Non-Parametric External Persistent Shelf Bank (Host RAM / NVMe SSD storage)
+    use_external_shelf_bank: bool = False # Query millions of factual chunks stored outside GPU VRAM
+    external_bank_top_k: int = 4          # Number of external chunks retrieved per query
+    external_bank_key_dim: int = 64       # Dimension of external chunk landmark keys
+    external_bank_chunk_size: int = 64    # Tokens per external chunk
+    external_bank_stride: Optional[int] = None # Window query stride (default None = chunk_size)
+    external_bank_layers: str = "3,7"     # Comma-separated layer indices for external retrieval ("3,7" or "all")
+    external_bank_min_sim: float = 0.68   # Minimum max-similarity threshold before external readout is attenuated to 0
 
 
 # -----------------------------------------------------------------------------
@@ -179,13 +209,15 @@ def chunked_cross_entropy(
     lm_head_weight: torch.Tensor,
     targets: torch.Tensor,
     chunk_size: int = 2048,
-) -> torch.Tensor:
+    return_per_token_loss: bool = False,
+) -> Union[torch.Tensor, Tuple[torch.Tensor, torch.Tensor]]:
     """
     Computes cross-entropy loss in sequential token slices to prevent VRAM explosion
     when projecting large sequence lengths (e.g. 8K) against large vocabularies.
     """
     total_tokens = hidden_states.size(0)
     total_loss = torch.tensor(0.0, device=hidden_states.device, dtype=torch.float32)
+    per_token_losses = [] if return_per_token_loss else None
 
     for i in range(0, total_tokens, chunk_size):
         end_idx = min(i + chunk_size, total_tokens)
@@ -193,15 +225,27 @@ def chunked_cross_entropy(
         t_chunk = targets[i:end_idx]
 
         logits_chunk = F.linear(h_chunk, lm_head_weight)
-        loss_chunk = F.cross_entropy(logits_chunk.float(), t_chunk, reduction="sum")
-        total_loss = total_loss + loss_chunk
+        if return_per_token_loss:
+            loss_unreduced = F.cross_entropy(logits_chunk.float(), t_chunk, reduction="none")
+            total_loss = total_loss + loss_unreduced.sum()
+            per_token_losses.append(loss_unreduced.detach())
+        else:
+            loss_chunk = F.cross_entropy(logits_chunk.float(), t_chunk, reduction="sum")
+            total_loss = total_loss + loss_chunk
 
-    return total_loss / max(total_tokens, 1)
+    mean_loss = total_loss / max(total_tokens, 1)
+    if return_per_token_loss:
+        return mean_loss, torch.cat(per_token_losses)
+    return mean_loss
 
 
 # -----------------------------------------------------------------------------
 # Rotary Position Embeddings (relative; no table; unbounded positions)
 # -----------------------------------------------------------------------------
+
+_ROPE_CACHE: Dict[Tuple[int, int, float, str, torch.dtype], Tuple[torch.Tensor, torch.Tensor]] = {}
+_MASK_CACHE: Dict[Tuple, torch.Tensor] = {}
+
 
 def _rope_cos_sin(positions: torch.Tensor, head_dim: int, theta: float, dtype: torch.dtype):
     """positions: integer tensor of any shape -> (cos, sin) shaped [..., head_dim//2]."""
@@ -209,6 +253,53 @@ def _rope_cos_sin(positions: torch.Tensor, head_dim: int, theta: float, dtype: t
     inv = 1.0 / (theta ** (torch.arange(0, half, device=positions.device, dtype=torch.float32) / half))
     ang = positions.to(torch.float32)[..., None] * inv
     return ang.cos().to(dtype), ang.sin().to(dtype)
+
+
+def _get_rope_cos_sin_1d(
+    length: int, head_dim: int, theta: float, device: torch.device, dtype: torch.dtype
+) -> Tuple[torch.Tensor, torch.Tensor]:
+    """Cached 1D RoPE cos/sin for positions [0..length-1] to avoid 18x recomputation per step."""
+    key = (length, head_dim, float(theta), str(device), dtype)
+    cached = _ROPE_CACHE.get(key)
+    if cached is None:
+        if len(_ROPE_CACHE) > 64:
+            _ROPE_CACHE.clear()
+        pos = torch.arange(length, device=device)
+        cached = _rope_cos_sin(pos, head_dim, theta, dtype)
+        _ROPE_CACHE[key] = cached
+    return cached
+
+
+def _get_window_mask(NB: int, W: int, device: torch.device) -> torch.Tensor:
+    key = ("win", NB, W, str(device))
+    mask = _MASK_CACHE.get(key)
+    if mask is None:
+        if len(_MASK_CACHE) > 64:
+            _MASK_CACHE.clear()
+        j = torch.arange(NB, device=device).view(NB, 1, 1)
+        qi = torch.arange(W, device=device).view(1, W, 1)
+        ki = torch.arange(2 * W, device=device).view(1, 1, 2 * W)
+        prev_vis = (ki < W) & (j > 0)
+        own_vis = ((ki - W) >= 0) & ((ki - W) <= qi)
+        mask = (prev_vis | own_vis).view(1, NB, W, 2 * W)
+        _MASK_CACHE[key] = mask
+    return mask
+
+
+def _get_shelf_masks(NC: int, device: torch.device) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    key = ("shelf", NC, str(device))
+    cached = _MASK_CACHE.get(key)
+    if cached is None:
+        if len(_MASK_CACHE) > 64:
+            _MASK_CACHE.clear()
+        i_idx = torch.arange(NC, device=device)
+        causal_chunk_mask = torch.tril(torch.ones(NC, NC, device=device, dtype=torch.bool), diagonal=-1)
+        i_grid = i_idx.view(NC, 1)
+        j_grid = i_idx.view(1, NC)
+        cand_mask = (j_grid < i_grid) & ~((i_grid >= 3) & ((j_grid == 0) | (j_grid == i_grid - 1)))
+        cached = (i_idx, causal_chunk_mask, cand_mask)
+        _MASK_CACHE[key] = cached
+    return cached
 
 
 def _apply_rope(x: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor) -> torch.Tensor:
@@ -371,7 +462,7 @@ class DyadicShelfAttention(nn.Module):
 
         # rotate q/k by absolute positions (RoPE): only relative offsets remain
         if self.use_rope:
-            cos, sin = _rope_cos_sin(torch.arange(NB * W, device=q.device), hd, self.rope_theta, q.dtype)
+            cos, sin = _get_rope_cos_sin_1d(NB * W, hd, self.rope_theta, q.device, q.dtype)
             q4 = _apply_rope(q4, cos, sin)
             k4 = _apply_rope(k4, cos, sin)
 
@@ -384,16 +475,8 @@ class DyadicShelfAttention(nn.Module):
 
         # mask [NB, W, 2W]: prev-block cols visible only for blocks j>0 (no padded
         # zeros in block 0's softmax); own-block cols visible when t <= qi
-        j = torch.arange(NB, device=q.device).view(NB, 1, 1)
-        qi = torch.arange(W, device=q.device).view(1, W, 1)
-        ki = torch.arange(2 * W, device=q.device).view(1, 1, 2 * W)
-        prev_vis = (ki < W) & (j > 0)                  # [NB,1,2W]
-        own_vis = ((ki - W) >= 0) & ((ki - W) <= qi)   # [1,W,2W]
-        mask = (prev_vis | own_vis).view(1, NB, W, 2 * W)
-        logits = torch.matmul(q_blk, k_blk.transpose(-1, -2)) / math.sqrt(hd)
-        logits = logits.masked_fill(~mask, float("-inf"))
-        attn = F.softmax(logits, dim=-1)
-        out = torch.matmul(attn, v_blk)                      # [B,H,NB,W,hd]
+        mask = _get_window_mask(NB, W, q.device)
+        out = F.scaled_dot_product_attention(q_blk, k_blk, v_blk, attn_mask=mask.unsqueeze(0))  # [B,H,NB,W,hd]
         out = out.permute(0, 2, 3, 1, 4).reshape(B, NB * W, H, hd)  # [B,NB,W,H,hd] -> [B,NB*W,H,hd] (position-major)
         return out[:, :T]
 
@@ -509,8 +592,7 @@ class DyadicShelfAttention(nn.Module):
 
         # Apply RoPE ONCE to all queries and keys before partitioning into shelves (O(T) instead of O(T * top_k))
         if self.use_rope:
-            pos_all = torch.arange(T_pad, device=x.device)
-            cos_all, sin_all = _rope_cos_sin(pos_all, hd, self.rope_theta, q_raw.dtype)
+            cos_all, sin_all = _get_rope_cos_sin_1d(T_pad, hd, self.rope_theta, x.device, q_raw.dtype)
             q_raw = _apply_rope(q_raw, cos_all, sin_all)
             k_raw = _apply_rope(k_raw, cos_all, sin_all)
 
@@ -522,7 +604,7 @@ class DyadicShelfAttention(nn.Module):
         coarse_logits_sub = torch.matmul(q_lm_sub, k_lm.unsqueeze(2).transpose(-1, -2)) * 10.0
 
         # Strict causal chunk mask: chunk i can only retrieve completed past chunks j < i
-        causal_chunk_mask = torch.tril(torch.ones(NC, NC, device=x.device, dtype=torch.bool), diagonal=-1)
+        i_idx, causal_chunk_mask, cand_mask = _get_shelf_masks(NC, x.device)
         neg_inf = -1e4 if coarse_logits_sub.dtype == torch.float16 else -1e9
         coarse_logits_sub = coarse_logits_sub.masked_fill(~causal_chunk_mask.view(1, 1, NC, 1, NC), neg_inf)
 
@@ -530,13 +612,7 @@ class DyadicShelfAttention(nn.Module):
 
         if self.routing_mode == "hybrid_anchor_shelf":
             # Expert 4 Optimized: Hybrid Anchor + Content-Matched + Non-Duplicate Dispersed Shelves
-            i_idx = torch.arange(NC, device=x.device)
             i_mid = (i_idx - 2).clamp(min=1)
-
-            i_grid = i_idx.view(NC, 1)
-            j_grid = torch.arange(NC, device=x.device).view(1, NC)
-            cand_mask = j_grid < i_grid
-            cand_mask = cand_mask & ~((i_grid >= 3) & ((j_grid == 0) | (j_grid == i_grid - 1)))
             coarse_cand_sub = coarse_logits_sub.masked_fill(~cand_mask.view(1, 1, NC, 1, NC), neg_inf)
             _, top_chunks_s2 = coarse_cand_sub.topk(1, dim=-1)  # [B, H, NC, NS, 1]
 
@@ -740,10 +816,80 @@ class DyadicShelfBlock(nn.Module):
         else:
             self.gate_mlp = None
 
+        # Hierarchical Cognitive Memory Sublayer (Abstract Thought Blackboard default)
+        self.use_memory = getattr(config, "use_hierarchical_memory", False)
+        if self.use_memory:
+            mem_sub = HierarchicalMemorySublayer(
+                dim=config.dim,
+                layer_idx=self.layer_idx,
+                total_layers=config.num_layers,
+                memory_mode=getattr(config, "memory_mode", "thought"),
+                detailed_layers=getattr(config, "memory_detailed_layers", 0),
+                abstract_layers=getattr(config, "memory_abstract_layers", 6),
+                n_plates=getattr(config, "holo_n_plates", 256),
+                plate_dim=getattr(config, "holo_plate_dim", 64),
+                hopfield_slots=getattr(config, "hopfield_slots", 128),
+                hopfield_dim=getattr(config, "hopfield_dim", 64),
+                hopfield_beta=getattr(config, "hopfield_beta", 12.0),
+                thought_slots=getattr(config, "thought_slots", 16),
+                thought_dim=getattr(config, "thought_dim", 64),
+                thought_delib_steps=getattr(config, "thought_delib_steps", 2),
+                init_gate_bias=getattr(config, "memory_gate_bias", 1.0),
+            )
+            if mem_sub.tier == "none" or mem_sub.memory is None:
+                self.norm_mem = None
+                self.memory_layer = None
+            else:
+                self.norm_mem = RMSNorm(config.dim)
+                self.memory_layer = mem_sub
+        else:
+            self.norm_mem = None
+            self.memory_layer = None
+
+        # External Persistent Shelf Bank Retriever (Host RAM / NVMe SSD)
+        self.use_external_bank = getattr(config, "use_external_shelf_bank", False)
+        ext_layers = getattr(config, "external_bank_layers", None)
+        layer_active = True
+        if ext_layers is not None and ext_layers != "all":
+            if isinstance(ext_layers, str):
+                ext_indices = [int(x.strip()) for x in ext_layers.split(",") if x.strip()]
+            elif isinstance(ext_layers, (list, tuple, set)):
+                ext_indices = list(ext_layers)
+            else:
+                ext_indices = None
+            if ext_indices is not None and self.layer_idx not in ext_indices:
+                layer_active = False
+
+        if self.use_external_bank and layer_active:
+            from external_shelf_store import ExternalShelfRetriever
+            self.external_retriever = ExternalShelfRetriever(
+                dim=config.dim,
+                d_key=getattr(config, "external_bank_key_dim", 64),
+                chunk_size=getattr(config, "external_bank_chunk_size", 64),
+                top_k=getattr(config, "external_bank_top_k", 4),
+                init_gate_bias=getattr(config, "memory_gate_bias", -2.0),
+                vocab_size=getattr(config, "vocab_size", 32000),
+                stride=getattr(config, "external_bank_stride", None),
+                min_sim=getattr(config, "external_bank_min_sim", 0.68),
+            )
+            self.norm_ext = RMSNorm(config.dim)
+        else:
+            self.external_retriever = None
+            self.norm_ext = None
+
         self.last_write_loss: Optional[torch.Tensor] = None
+        self.last_mem_loss: Optional[torch.Tensor] = None
         self.last_stats: dict = {}
 
-    def forward(self, x: torch.Tensor) -> torch.Tensor:
+    def forward(
+        self,
+        x: torch.Tensor,
+        token_ids: Optional[torch.Tensor] = None,
+        thought_state: Optional[torch.Tensor] = None,
+        shelf_bank: Optional[object] = None,
+        token_embedding: Optional[nn.Embedding] = None,
+        return_thought: bool = False,
+    ) -> Union[torch.Tensor, Tuple[torch.Tensor, Optional[torch.Tensor]]]:
         write_losses = []
 
         # 1. Attention sublayer
@@ -759,16 +905,42 @@ class DyadicShelfBlock(nn.Module):
             delta_attn = torch.roll(delta_attn, shifts=-self.shift_attn, dims=-1)
 
         if self.gate_attn is not None:
-            w_attn, f_attn = self.gate_attn(delta_attn, self.norm1(x) if self.state_conditioned else None)
+            x_state1 = norm_x1 if (self.state_conditioned and self.shift_attn == 0) else (self.norm1(x) if self.state_conditioned else None)
+            w_attn, f_attn = self.gate_attn(delta_attn, x_state1)
             x = x + w_attn
             if self.training:
                 write_losses.append(w_attn.abs().mean())
-            self.last_stats["gate_attn_mean"] = f_attn.detach().mean().item()
-            self.last_stats["gate_attn_closed"] = (f_attn.detach() < 0.5).float().mean().item()
+                self.last_stats["gate_attn_mean"] = f_attn.detach().mean()
+                self.last_stats["gate_attn_closed"] = (f_attn.detach() < 0.5).float().mean()
+            else:
+                self.last_stats["gate_attn_mean"] = f_attn.detach().mean().item()
+                self.last_stats["gate_attn_closed"] = (f_attn.detach() < 0.5).float().mean().item()
         else:
             x = x + delta_attn
 
-        # 2. MLP sublayer
+        # 2. Hierarchical Cognitive Memory Sublayer (Abstract Thought Blackboard)
+        if self.memory_layer is not None:
+            norm_xm = self.norm_mem(x)
+            fused_m, mem_aux, thought_state = self.memory_layer(
+                norm_xm, token_ids=token_ids, thought_state=thought_state
+            )
+            # Surprisal gate yields fused_m = norm_xm + gate * mem_vec
+            x = x + (fused_m - norm_xm)
+            self.last_mem_loss = mem_aux
+            self.last_stats["mem_tier"] = self.memory_layer.tier
+            self.last_stats["mem_gate_mean"] = self.memory_layer.last_gate_mean
+
+        # 2b. External Persistent Shelf Bank Retrieval (Host RAM / NVMe SSD)
+        if self.external_retriever is not None and shelf_bank is not None and token_embedding is not None:
+            norm_xe = self.norm_ext(x)
+            fused_e, gate_e, ext_stats = self.external_retriever(
+                norm_xe, shelf_bank=shelf_bank, token_embedding=token_embedding, token_ids=token_ids
+            )
+            x = x + (fused_e - norm_xe)
+            self.last_stats["ext_gate_mean"] = ext_stats.get("gate_openness", 0.0)
+            self.last_stats["ext_sim"] = ext_stats.get("mean_retrieval_sim", 0.0)
+
+        # 3. MLP sublayer
         if self.shift_mlp != 0:
             x_in2 = torch.roll(x, shifts=self.shift_mlp, dims=-1)
         else:
@@ -781,12 +953,16 @@ class DyadicShelfBlock(nn.Module):
             delta_mlp = torch.roll(delta_mlp, shifts=-self.shift_mlp, dims=-1)
 
         if self.gate_mlp is not None:
-            w_mlp, f_mlp = self.gate_mlp(delta_mlp, self.norm2(x) if self.state_conditioned else None)
+            x_state2 = norm_x2 if (self.state_conditioned and self.shift_mlp == 0) else (self.norm2(x) if self.state_conditioned else None)
+            w_mlp, f_mlp = self.gate_mlp(delta_mlp, x_state2)
             x = x + w_mlp
             if self.training:
                 write_losses.append(w_mlp.abs().mean())
-            self.last_stats["gate_mlp_mean"] = f_mlp.detach().mean().item()
-            self.last_stats["gate_mlp_closed"] = (f_mlp.detach() < 0.5).float().mean().item()
+                self.last_stats["gate_mlp_mean"] = f_mlp.detach().mean()
+                self.last_stats["gate_mlp_closed"] = (f_mlp.detach() < 0.5).float().mean()
+            else:
+                self.last_stats["gate_mlp_mean"] = f_mlp.detach().mean().item()
+                self.last_stats["gate_mlp_closed"] = (f_mlp.detach() < 0.5).float().mean().item()
         else:
             x = x + delta_mlp
 
@@ -795,6 +971,8 @@ class DyadicShelfBlock(nn.Module):
         else:
             self.last_write_loss = None
 
+        if return_thought:
+            return x, thought_state
         return x
 
 
@@ -818,7 +996,7 @@ class DyadicShelfLM(nn.Module):
 
     def _init_weights(self):
         for m in self.modules():
-            if isinstance(m, CoherenceWriteGate):
+            if isinstance(m, (CoherenceWriteGate, SurprisalMemoryGate)):
                 continue
             elif isinstance(m, nn.Linear):
                 nn.init.normal_(m.weight, mean=0.0, std=0.02)
@@ -830,12 +1008,16 @@ class DyadicShelfLM(nn.Module):
         for m in self.modules():
             if isinstance(m, CoherenceWriteGate):
                 m.reset_parameters()
+            elif isinstance(m, SurprisalMemoryGate):
+                m.reset_parameters(getattr(self.config, "memory_gate_bias", 1.0))
 
     def forward(
         self,
         idx: torch.Tensor,
         targets: Optional[torch.Tensor] = None,
+        shelf_bank: Optional[object] = None,
         chunk_size_ce: int = 2048,
+        grad_checkpoint_layers: int = 0,
     ) -> Tuple[Optional[torch.Tensor], Optional[torch.Tensor]]:
         """
         Forward pass.
@@ -844,15 +1026,47 @@ class DyadicShelfLM(nn.Module):
         """
         B, T = idx.shape
         x = self.token_emb(idx)
-        for block in self.blocks:
-            x = block(x)
+        thought_state = None
+        for i, block in enumerate(self.blocks):
+            if self.training and grad_checkpoint_layers > 0 and i < grad_checkpoint_layers:
+                def _ckpt_fn(x_in, ts_in, blk=block):
+                    return blk(
+                        x_in,
+                        token_ids=idx,
+                        thought_state=ts_in,
+                        shelf_bank=shelf_bank,
+                        token_embedding=self.token_emb,
+                        return_thought=True,
+                    )
+                x, thought_state = torch.utils.checkpoint.checkpoint(
+                    _ckpt_fn, x, thought_state, use_reentrant=False
+                )
+            else:
+                x, thought_state = block(
+                    x,
+                    token_ids=idx,
+                    thought_state=thought_state,
+                    shelf_bank=shelf_bank,
+                    token_embedding=self.token_emb,
+                    return_thought=True,
+                )
         x = self.final_norm(x)
 
         if targets is not None:
             # Memory-efficient chunked cross entropy over 8K context
             flat_x = x.contiguous().view(-1, self.config.dim)
             flat_targets = targets.contiguous().view(-1)
-            loss = chunked_cross_entropy(flat_x, self.lm_head.weight, flat_targets, chunk_size=chunk_size_ce)
+            chunk_sz = getattr(self.config, "external_bank_chunk_size", 64)
+            num_chunks = T // chunk_sz
+
+            if getattr(self.config, "use_external_shelf_bank", False) and num_chunks > 0:
+                loss, per_tok = chunked_cross_entropy(
+                    flat_x, self.lm_head.weight, flat_targets, chunk_size=chunk_size_ce, return_per_token_loss=True
+                )
+                self.last_chunk_losses = per_tok[: B * num_chunks * chunk_sz].view(B, num_chunks, chunk_sz).mean(dim=-1)
+            else:
+                loss = chunked_cross_entropy(flat_x, self.lm_head.weight, flat_targets, chunk_size=chunk_size_ce)
+                self.last_chunk_losses = None
 
             # Accumulate auxiliary contrastive routing losses across layers if present
             if self.config.routing_mode == "aux_contrastive" and self.training:
@@ -871,10 +1085,39 @@ class DyadicShelfLM(nn.Module):
                     mean_write = torch.stack(write_penalties).mean()
                     loss = loss + self.config.coherence_laziness_lambda * mean_write
 
+            # Hierarchical Cognitive Memory regularizers (attractor diversity & thought coherence)
+            if self.config.use_hierarchical_memory and self.training:
+                mem_losses = [
+                    block.last_mem_loss for block in self.blocks
+                    if hasattr(block, "last_mem_loss") and block.last_mem_loss is not None
+                ]
+                if mem_losses:
+                    mean_mem = torch.stack(mem_losses).mean()
+                    loss = loss + getattr(self.config, "memory_loss_weight", 0.01) * mean_mem
+
             return None, loss
         else:
             logits = self.lm_head(x)
             return logits, None
+
+    def get_memory_stats(self) -> dict:
+        """Returns aggregate statistics for all memory tiers across layers."""
+        stats = {}
+        for i, b in enumerate(self.blocks):
+            if hasattr(b, "memory_layer") and b.memory_layer is not None:
+                stats[f"layer_{i}_tier"] = b.memory_layer.tier
+                gm = b.memory_layer.last_gate_mean
+                stats[f"layer_{i}_gate_mean"] = gm.item() if isinstance(gm, torch.Tensor) else gm
+                if b.memory_layer.tier == "semantic" and hasattr(b.memory_layer.memory, "last_entropy"):
+                    stats[f"layer_{i}_hopfield_entropy"] = b.memory_layer.memory.last_entropy
+            if hasattr(b, "external_retriever") and b.external_retriever is not None:
+                if "ext_gate_mean" in b.last_stats:
+                    eg = b.last_stats["ext_gate_mean"]
+                    stats[f"layer_{i}_ext_gate"] = eg.item() if isinstance(eg, torch.Tensor) else eg
+                if "ext_sim" in b.last_stats:
+                    es = b.last_stats["ext_sim"]
+                    stats[f"layer_{i}_ext_sim"] = es.item() if isinstance(es, torch.Tensor) else es
+        return stats
 
     def get_coherence_stats(self) -> dict:
         """Returns aggregate statistics for all coherence gates across layers."""
@@ -889,7 +1132,8 @@ class DyadicShelfLM(nn.Module):
             if hasattr(block, "last_stats"):
                 for k in ("gate_attn_mean", "gate_attn_closed", "gate_mlp_mean", "gate_mlp_closed"):
                     if k in block.last_stats:
-                        stats[k].append(block.last_stats[k])
+                        v = block.last_stats[k]
+                        stats[k].append(v.item() if isinstance(v, torch.Tensor) else v)
             if hasattr(block, "last_write_loss") and block.last_write_loss is not None:
                 stats["write_l1"].append(block.last_write_loss.detach().item())
 
@@ -910,6 +1154,7 @@ class DyadicShelfLM(nn.Module):
         top_k: int = 50,
         top_p: float = 0.9,
         repetition_penalty: float = 1.0,
+        shelf_bank: Optional[object] = None,
     ) -> torch.Tensor:
         """
         Autoregressive generation.
@@ -919,35 +1164,60 @@ class DyadicShelfLM(nn.Module):
         """
         self.eval()
         idx = prompt_tokens.clone()
+        max_len = self.config.max_seq_len
+        spilled_until = 0
+        chunk_sz = getattr(shelf_bank, "chunk_size", self.config.chunk_size) if shelf_bank is not None else self.config.chunk_size
+        ctx_mgr = (
+            shelf_bank.temporary_shelves()
+            if (shelf_bank is not None and hasattr(shelf_bank, "temporary_shelves"))
+            else nullcontext()
+        )
 
-        for _ in range(max_new_tokens):
-            idx_cond = idx if idx.size(1) <= self.config.max_seq_len else idx[:, -self.config.max_seq_len:]
-            logits, _ = self(idx_cond)
-            next_logits = logits[:, -1, :] / max(temperature, 1e-5)
+        with ctx_mgr:
+            for _ in range(max_new_tokens):
+                if idx.size(1) > max_len:
+                    overflow = idx.size(1) - max_len
+                    if shelf_bank is not None and hasattr(shelf_bank, "ingest_tokens"):
+                        if spilled_until == 0:
+                            for b_i in range(idx.size(0)):
+                                shelf_bank.ingest_tokens(idx[b_i, :overflow])
+                            spilled_until = overflow
+                        elif overflow - spilled_until >= chunk_sz:
+                            n_full = ((overflow - spilled_until) // chunk_sz) * chunk_sz
+                            end_sp = spilled_until + n_full
+                            for b_i in range(idx.size(0)):
+                                shelf_bank.ingest_tokens(idx[b_i, spilled_until:end_sp])
+                            spilled_until = end_sp
+                    idx_cond = idx[:, -max_len:]
+                else:
+                    idx_cond = idx
 
-            if repetition_penalty and repetition_penalty != 1.0:
-                token_ids = torch.unique(idx_cond)
-                pen = torch.ones_like(next_logits)
-                pen[:, token_ids] = repetition_penalty
-                next_logits = torch.where(next_logits < 0, next_logits * pen, next_logits / pen)
+                logits, _ = self(idx_cond, shelf_bank=shelf_bank)
+                next_logits = logits[:, -1, :] / max(temperature, 1e-5)
 
-            if top_k > 0:
-                v, _ = torch.topk(next_logits, min(top_k, next_logits.size(-1)))
-                next_logits[next_logits < v[:, [-1]]] = -float("Inf")
+                if repetition_penalty and repetition_penalty != 1.0:
+                    token_ids = torch.unique(idx_cond)
+                    pen = torch.ones_like(next_logits)
+                    pen[:, token_ids] = repetition_penalty
+                    next_logits = torch.where(next_logits < 0, next_logits * pen, next_logits / pen)
 
-            if 0.0 < top_p < 1.0:
-                sorted_logits, sorted_indices = torch.sort(next_logits, descending=True)
-                cumulative_probs = torch.cumsum(F.softmax(sorted_logits, dim=-1), dim=-1)
+                if top_k > 0:
+                    v, _ = torch.topk(next_logits, min(top_k, next_logits.size(-1)))
+                    next_logits[next_logits < v[:, [-1]]] = -float("Inf")
 
-                sorted_indices_to_remove = cumulative_probs > top_p
-                sorted_indices_to_remove[..., 1:] = sorted_indices_to_remove[..., :-1].clone()
-                sorted_indices_to_remove[..., 0] = 0
+                if 0.0 < top_p < 1.0:
+                    sorted_logits, sorted_indices = torch.sort(next_logits, descending=True)
+                    cumulative_probs = torch.cumsum(F.softmax(sorted_logits, dim=-1), dim=-1)
 
-                indices_to_remove = sorted_indices[sorted_indices_to_remove]
-                next_logits[:, indices_to_remove] = -float("Inf")
+                    sorted_indices_to_remove = cumulative_probs > top_p
+                    sorted_indices_to_remove[..., 1:] = sorted_indices_to_remove[..., :-1].clone()
+                    sorted_indices_to_remove[..., 0] = 0
 
-            probs = F.softmax(next_logits, dim=-1)
-            next_token = torch.multinomial(probs, num_samples=1)
-            idx = torch.cat((idx, next_token), dim=1)
+                    indices_to_remove = sorted_indices[sorted_indices_to_remove]
+                    next_logits[:, indices_to_remove] = -float("Inf")
+
+                probs = F.softmax(next_logits, dim=-1)
+                next_token = torch.multinomial(probs, num_samples=1)
+                idx = torch.cat((idx, next_token), dim=1)
 
         return idx

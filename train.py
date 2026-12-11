@@ -31,6 +31,7 @@ from typing import List, Optional, Tuple
 import numpy as np
 import torch
 import torch.nn as nn
+import torch.nn.functional as F
 
 from dataset_mixer import (
     DatasetMixer,
@@ -39,7 +40,9 @@ from dataset_mixer import (
     parse_text_columns,
     print_mix_stats,
     reconcile_completed,
+    reconcile_positions,
     write_completed_log,
+    write_positions_log,
 )
 from val_eval import HeldOutEval
 from model import DyadicShelfConfig, DyadicShelfLM
@@ -80,6 +83,7 @@ def evaluate_loss(
     device: str,
     num_batches: int = 15,
     use_amp: bool = True,
+    shelf_bank=None,
 ):
     model.eval()
     losses = []
@@ -97,7 +101,7 @@ def evaluate_loss(
         x = data[idx : idx + seq_len].unsqueeze(0).to(device).long()
         y = data[idx + 1 : idx + seq_len + 1].unsqueeze(0).to(device).long()
         with amp_ctx:
-            _, loss = model(x, y)
+            _, loss = model(x, y, shelf_bank=shelf_bank)
         losses.append(loss.item())
 
     model.train()
@@ -204,6 +208,17 @@ def train_tokenizer_from_parquet(
     return BPETokenizerWrapper(tokenizer)
 
 
+def _resolve_amp_dtype(args, device: str) -> torch.dtype:
+    req = getattr(args, "amp_dtype", "auto")
+    if req == "bf16":
+        return torch.bfloat16
+    if req == "fp16":
+        return torch.float16
+    if device.startswith("cuda") and torch.cuda.is_available() and torch.cuda.is_bf16_supported():
+        return torch.bfloat16
+    return torch.float16
+
+
 def accumulate_grads(
     model: nn.Module,
     micro: List[Tuple[torch.Tensor, torch.Tensor]],
@@ -212,32 +227,52 @@ def accumulate_grads(
     use_amp: bool,
     scaler=None,
     use_gsci: bool = False,
+    shelf_bank=None,
 ) -> float:
     params = [p for p in model.parameters() if p.requires_grad]
     n = len(micro)
-    tot_loss = 0.0
+    tot_loss_t = torch.zeros((), device=device, dtype=torch.float32)
+    amp_dtype = _resolve_amp_dtype(args, device)
+    ckpt_layers = int(getattr(args, "grad_checkpoint_layers", 0) or 0)
+
+    do_surprisal = (
+        shelf_bank is not None
+        and getattr(args, "external_bank_surprisal_write", True)
+    )
 
     if not use_gsci:
         for p in params:
             p.grad = None
-        for x, y in micro:
+        for m_idx, (x, y) in enumerate(micro):
             if use_amp and device.startswith("cuda"):
                 try:
-                    autocast_ctx = torch.amp.autocast("cuda", dtype=torch.float16)
+                    autocast_ctx = torch.amp.autocast("cuda", dtype=amp_dtype)
                 except Exception:
-                    autocast_ctx = torch.cuda.amp.autocast(dtype=torch.float16)
+                    autocast_ctx = torch.cuda.amp.autocast(dtype=amp_dtype)
                 with autocast_ctx:
-                    _, loss = model(x, y)
+                    _, loss = model(x, y, shelf_bank=shelf_bank, grad_checkpoint_layers=ckpt_layers)
                 scaled_loss = loss * (1.0 / n)
                 if scaler is not None and scaler.is_enabled():
                     scaler.scale(scaled_loss).backward()
                 else:
                     scaled_loss.backward()
             else:
-                _, loss = model(x, y)
+                _, loss = model(x, y, shelf_bank=shelf_bank, grad_checkpoint_layers=ckpt_layers)
                 (loss * (1.0 / n)).backward()
-            tot_loss += loss.item() / n
-        return tot_loss
+
+            if do_surprisal and m_idx == n - 1 and getattr(model, "last_chunk_losses", None) is not None:
+                from external_shelf_store import consolidate_surprisal_chunks
+                consolidate_surprisal_chunks(
+                    tokens=x,
+                    chunk_losses=model.last_chunk_losses,
+                    shelf_bank=shelf_bank,
+                    surprisal_threshold=getattr(args, "external_bank_surprisal_threshold", 4.5),
+                    max_chunks_per_step=getattr(args, "external_bank_max_writes_per_step", 8),
+                    chunk_size=getattr(args, "external_bank_chunk_size", 64),
+                )
+
+            tot_loss_t = tot_loss_t + loss.detach() * (1.0 / n)
+        return float(tot_loss_t.item())
 
     # GSCI enabled
     group_grads = []
@@ -249,20 +284,32 @@ def accumulate_grads(
             scale = 1.0 / len(grp)
             if use_amp and device.startswith("cuda"):
                 try:
-                    autocast_ctx = torch.amp.autocast("cuda", dtype=torch.float16)
+                    autocast_ctx = torch.amp.autocast("cuda", dtype=amp_dtype)
                 except Exception:
-                    autocast_ctx = torch.cuda.amp.autocast(dtype=torch.float16)
+                    autocast_ctx = torch.cuda.amp.autocast(dtype=amp_dtype)
                 with autocast_ctx:
-                    _, loss = model(x, y)
+                    _, loss = model(x, y, shelf_bank=shelf_bank)
                 scaled_loss = loss * scale
                 if scaler is not None and scaler.is_enabled():
                     scaler.scale(scaled_loss).backward()
                 else:
                     scaled_loss.backward()
             else:
-                _, loss = model(x, y)
+                _, loss = model(x, y, shelf_bank=shelf_bank)
                 (loss * scale).backward()
-            tot_loss += loss.item() / n
+
+            if do_surprisal and i == n - 1 and getattr(model, "last_chunk_losses", None) is not None:
+                from external_shelf_store import consolidate_surprisal_chunks
+                consolidate_surprisal_chunks(
+                    tokens=x,
+                    chunk_losses=model.last_chunk_losses,
+                    shelf_bank=shelf_bank,
+                    surprisal_threshold=getattr(args, "external_bank_surprisal_threshold", 4.5),
+                    max_chunks_per_step=getattr(args, "external_bank_max_writes_per_step", 8),
+                    chunk_size=getattr(args, "external_bank_chunk_size", 64),
+                )
+
+            tot_loss_t = tot_loss_t + loss.detach() * (1.0 / n)
 
         # Capture group gradients
         if use_amp and scaler is not None and device.startswith("cuda") and scaler.is_enabled():
@@ -288,7 +335,64 @@ def accumulate_grads(
                 combined = combined * scaler.get_scale()
             p.grad = combined
 
-    return tot_loss
+    return float(tot_loss_t.item())
+
+
+def prepopulate_shelf_bank_from_mixer(
+    mixer,
+    shelf_bank,
+    num_chunks: int,
+    seq_len: int,
+    device: str,
+    chunk_size: int = 64,
+):
+    """Pre-populates the external shelf bank from streaming datasets to bootstrap retrieval."""
+    if num_chunks <= 0 or shelf_bank is None:
+        return
+    print(f"[*] Pre-populating External Shelf Bank with {num_chunks:,} chunks ({num_chunks * chunk_size:,} tokens)...", flush=True)
+    from external_shelf_store import get_landmark_projection
+    proj = get_landmark_projection(chunk_size=chunk_size, d_key=shelf_bank.d_key).cpu()
+    chunks_collected = 0
+
+    while chunks_collected < num_chunks:
+        b = mixer.get_batch(batch_size=4, device="cpu", seq_len=seq_len)
+        if b is None:
+            break
+        x, _ = b
+        B, T = x.shape
+        n_c = T // chunk_size
+        if n_c == 0:
+            continue
+        c_toks = x[:, : n_c * chunk_size].reshape(-1, chunk_size)
+        needed = min(c_toks.shape[0], num_chunks - chunks_collected)
+        c_toks = c_toks[:needed]
+
+        keys = torch.matmul(c_toks.to(torch.float32), proj)
+        keys = F.normalize(keys, p=2, dim=-1)
+        shelf_bank.add_shelves(keys, c_toks, overwrite_oldest=False)
+        chunks_collected += needed
+
+    print(f"[*] Pre-population complete: {shelf_bank.num_shelves:,} active shelves in Host RAM.", flush=True)
+
+
+def prepopulate_shelf_bank_from_tokens(
+    tokens: torch.Tensor,
+    shelf_bank,
+    num_chunks: int,
+    chunk_size: int = 64,
+):
+    """Pre-populates the external shelf bank from a single token tensor."""
+    num_chunks = min(num_chunks, len(tokens) // chunk_size)
+    if num_chunks <= 0 or shelf_bank is None:
+        return
+    print(f"[*] Pre-populating External Shelf Bank with {num_chunks:,} chunks from corpus...", flush=True)
+    from external_shelf_store import get_landmark_projection
+    proj = get_landmark_projection(chunk_size=chunk_size, d_key=shelf_bank.d_key).cpu()
+    c_toks = tokens[: num_chunks * chunk_size].reshape(num_chunks, chunk_size).cpu()
+    keys = torch.matmul(c_toks.to(torch.float32), proj)
+    keys = F.normalize(keys, p=2, dim=-1)
+    shelf_bank.add_shelves(keys, c_toks, overwrite_oldest=False)
+    print(f"[*] Pre-population complete: {shelf_bank.num_shelves:,} active shelves in Host RAM.", flush=True)
 
 
 def run_mixed_training(
@@ -301,9 +405,12 @@ def run_mixed_training(
     config: DyadicShelfConfig,
     tok_data: dict,
     ckpt: Optional[dict],
+    shelf_bank=None,
 ):
     log_path = args.completed_log or os.path.join(args.checkpoint_dir, "completed_files.json")
+    pos_log_path = os.path.join(args.checkpoint_dir, "parquet_positions.json")
     ledger = Ledger(reconcile_completed(args, ckpt, log_path))
+    positions = reconcile_positions(args, ckpt, pos_log_path)
     default_col, col_map = parse_text_columns(args.text_column)
     mixer = DatasetMixer(
         specs,
@@ -315,6 +422,7 @@ def run_mixed_training(
         col_map,
         ledger,
         seed=args.seed,
+        positions=positions,
     )
     if ckpt is not None:
         mixer.load_stats(ckpt.get("mixer_stats"))
@@ -323,6 +431,17 @@ def run_mixed_training(
         print("[*] Nothing to train: every dataset is fully completed (or has no files).")
         print("    Use --reset_completed to train them again. No checkpoint written.")
         return
+
+    # Pre-populate external shelf bank if requested and currently empty
+    if shelf_bank is not None and shelf_bank.num_shelves == 0 and getattr(args, "external_bank_prepopulate", 0) > 0:
+        prepopulate_shelf_bank_from_mixer(
+            mixer=mixer,
+            shelf_bank=shelf_bank,
+            num_chunks=args.external_bank_prepopulate,
+            seq_len=args.seq_len,
+            device=device,
+            chunk_size=getattr(args, "external_bank_chunk_size", 64),
+        )
 
     # Held-out validation set: hash-selected files, excluded from the training
     # mixer, never re-consumed. Replaces the old practice of writing the last
@@ -370,10 +489,12 @@ def run_mixed_training(
         use_gsci = False
 
     use_amp = (not args.no_amp) and device.startswith("cuda")
+    amp_dtype = _resolve_amp_dtype(args, device)
+    use_scaler = use_amp and (amp_dtype == torch.float16)
     try:
-        scaler = torch.amp.GradScaler("cuda", enabled=use_amp)
+        scaler = torch.amp.GradScaler("cuda", enabled=use_scaler)
     except Exception:
-        scaler = torch.cuda.amp.GradScaler(enabled=use_amp)
+        scaler = torch.cuda.amp.GradScaler(enabled=use_scaler)
 
     start_step = int(ckpt.get("step", ckpt.get("global_step", 0))) if ckpt else 0
     if start_step >= args.max_steps:
@@ -397,6 +518,7 @@ def run_mixed_training(
         # train_loss is the last training-batch loss, stored separately so the
         # two can no longer be confused.
         snap = ledger.snapshot()
+        current_positions = mixer.get_positions()
         ckpt_data = {
             "step": current_step,
             "global_step": current_step,
@@ -407,6 +529,7 @@ def run_mixed_training(
             "train_loss": train_loss,
             "tokenizer": tok_data,
             "completed_files": snap,
+            "parquet_positions": current_positions,
             "mixer_stats": mixer.stats_state(),
             "data_mode": "mixed",
             "args": vars(args),
@@ -414,8 +537,15 @@ def run_mixed_training(
         ckpt_file = os.path.join(args.checkpoint_dir, f"{tag}_model.pt")
         save_checkpoint_atomic(ckpt_file, ckpt_data)
         write_completed_log(log_path, snap, current_step)
+        write_positions_log(pos_log_path, current_positions, current_step)
         ledger.commit()
-        print(f"[*] Checkpoint saved ({tag}) at step {current_step}: '{ckpt_file}' | completed files: {len(snap)}")
+        if shelf_bank is not None:
+            shelf_save_path = os.path.join(args.checkpoint_dir, f"shelf_bank_{tag}.pt")
+            try:
+                shelf_bank.save(shelf_save_path)
+            except Exception as e:
+                print(f"[!] Warning: failed to save shelf bank to '{shelf_save_path}': {e}")
+        print(f"[*] Checkpoint saved ({tag}) at step {current_step}: '{ckpt_file}' | completed files: {len(snap)} | active positions: {len(current_positions)}")
 
     global_step = start_step
     interrupted = False
@@ -448,7 +578,7 @@ def run_mixed_training(
                 g["lr"] = cur_lr
 
             step_t0 = time.time()
-            tot_loss = accumulate_grads(model, micro, args, device, use_amp, scaler, use_gsci)
+            tot_loss = accumulate_grads(model, micro, args, device, use_amp, scaler, use_gsci, shelf_bank=shelf_bank)
 
             if not math.isfinite(tot_loss):
                 raise RuntimeError(f"Non-finite loss at step {step_no}: {tot_loss}")
@@ -465,6 +595,7 @@ def run_mixed_training(
             optimizer.zero_grad(set_to_none=True)
             global_step = step_no
             ledger.apply()
+            mixer.commit_positions()
 
             step_dt = (time.time() - step_t0) * 1000.0  # ms
             tokens_in_step = sum(x_i.shape[0] * x_i.shape[1] for x_i, _ in micro)
@@ -476,6 +607,15 @@ def run_mixed_training(
                 if config.use_coherence_kernel:
                     c_stats = model.get_coherence_stats()
                     c_str = f" | GateAttn: {c_stats.get('gate_attn_mean', 0.0):.3f} | GateMLP: {c_stats.get('gate_mlp_mean', 0.0):.3f} | WriteL1: {c_stats.get('write_l1', 0.0):.4f}"
+                m_str = ""
+                if config.use_hierarchical_memory:
+                    m_stats = model.get_memory_stats()
+                    g_means = [v for k, v in m_stats.items() if k.endswith("_gate_mean")]
+                    avg_gate = sum(g_means) / max(len(g_means), 1)
+                    m_str = f" | MemGate: {avg_gate*100:.1f}%"
+                e_str = ""
+                if shelf_bank is not None:
+                    e_str = f" | ExtShelves: {shelf_bank.num_shelves:,}"
                 print(
                     f"Step {global_step:5d}/{args.max_steps} | "
                     f"Loss: {tot_loss:.4f} | "
@@ -484,6 +624,8 @@ def run_mixed_training(
                     f"Throughput: {tokens_per_sec:7.1f} tok/s | "
                     f"VRAM: {vram_mb:.0f} MB"
                     f"{c_str}"
+                    f"{m_str}"
+                    f"{e_str}"
                 )
 
             if global_step % args.generate_interval == 0 or global_step == args.max_steps:
@@ -492,7 +634,7 @@ def run_mixed_training(
                     prompt_tokens = torch.tensor(
                         [tokenizer.encode(args.sample_prompt)], dtype=torch.long, device=device
                     )
-                    gen_tokens = model.generate(prompt_tokens, max_new_tokens=64, temperature=0.8, top_p=0.9)[0].tolist()
+                    gen_tokens = model.generate(prompt_tokens, max_new_tokens=64, temperature=0.8, top_p=0.9, shelf_bank=shelf_bank)[0].tolist()
                     generated_text = tokenizer.decode(gen_tokens)
                     print("-" * 75)
                     print(f"[SAMPLE GENERATION @ Step {global_step}]")
@@ -513,7 +655,7 @@ def run_mixed_training(
                 and (global_step % args.val_interval == 0 or global_step == start_step + 1)
             ):
                 v_loss, v_ppl, per_ds = val_eval.eval_loss(
-                    model, device, batch_size=max(args.batch_size, 1), batches_per_ds=args.val_batches
+                    model, device, batch_size=max(args.batch_size, 1), batches_per_ds=args.val_batches, shelf_bank=shelf_bank
                 )
                 last_val_loss = v_loss if v_loss == v_loss else None
                 if last_val_loss is not None and last_val_loss < best_val_loss:
@@ -626,6 +768,9 @@ def main():
     parser.add_argument("--rope_theta", type=float, default=10000.0, help="RoPE base; raise (NTK/YaRN-style) for inference well beyond the training context")
     parser.add_argument("--local_window", type=int, default=0, help="Dense causal sliding-window attention inside the local engine, in tokens (0=off; recommended 256 = 2x max_local_stride)")
     parser.add_argument("--use_salience_landmarks", action=argparse.BooleanOptionalAction, default=True, help="Learned query/key attention centroids for chunk landmarks in shelf retrieval (empirically optimal)")
+    parser.add_argument("--amp_dtype", type=str, default="auto", choices=["auto", "bf16", "fp16"], help="CUDA AMP dtype ('auto' uses bf16 when supported to avoid GradScaler overhead)")
+    parser.add_argument("--compile", action="store_true", help="Enable torch.compile() on the model for fused CUDA kernels")
+    parser.add_argument("--grad_checkpoint_layers", type=int, default=0, help="Apply activation checkpointing to the first N transformer blocks to fit larger batch_size under 12GB VRAM")
 
     # Coherence Kernel (Write-gating & Laziness)
     parser.add_argument("--use_coherence_kernel", action=argparse.BooleanOptionalAction, default=False, help="Enable Coherence Kernel write-gating on residual updates")
@@ -639,6 +784,37 @@ def main():
     # Unitary Drift (Zero-parameter cyclic coordinate rolling to break subspace symmetry)
     parser.add_argument("--use_unitary_drift", action=argparse.BooleanOptionalAction, default=False, help="Enable zero-parameter cyclic subspace coordinate drift across layers")
     parser.add_argument("--unitary_drift_mode", type=str, default="head", choices=["head", "half_head", "sublayer"], help="Coordinate drift shift mode")
+
+    # Cognitive Memory System (Abstract Thought Blackboard default; multi-tier modes supported)
+    parser.add_argument("--use_hierarchical_memory", action=argparse.BooleanOptionalAction, default=False, help="Enable cognitive memory subsystem")
+    parser.add_argument("--use_thought_blackboard", action=argparse.BooleanOptionalAction, default=False, help="Alias to enable Abstract Thought Blackboard memory")
+    parser.add_argument("--memory_mode", type=str, default="thought", choices=["thought", "hierarchical", "hopfield", "holographic"], help="Memory architecture mode (default: thought)")
+    parser.add_argument("--memory_detailed_layers", type=int, default=0, help="Number of lower layers allocated to Tier 1 Holographic Episodic Memory")
+    parser.add_argument("--memory_abstract_layers", type=int, default=6, help="Number of upper layers allocated to Tier 3 Latent Thought Workspace")
+    parser.add_argument("--holo_n_plates", type=int, default=256, help="Tier 1 Holographic frequency plates count")
+    parser.add_argument("--holo_plate_dim", type=int, default=64, help="Tier 1 Holographic plate dimension")
+    parser.add_argument("--hopfield_slots", type=int, default=128, help="Tier 2 Modern Hopfield attractor memory slots")
+    parser.add_argument("--hopfield_dim", type=int, default=64, help="Tier 2 Hopfield attractor dimension")
+    parser.add_argument("--hopfield_beta", type=float, default=12.0, help="Tier 2 Hopfield inverse temperature")
+    parser.add_argument("--thought_slots", type=int, default=16, help="Tier 3 Latent abstract thought vectors (blackboard)")
+    parser.add_argument("--thought_dim", type=int, default=64, help="Tier 3 Thought representation dimension")
+    parser.add_argument("--thought_delib_steps", type=int, default=2, help="Tier 3 Deliberative thought refinement iterations per layer")
+    parser.add_argument("--memory_gate_bias", type=float, default=1.0, help="Initial bias for memory surprisal gate (+1.0 starts ~73 percent open)")
+    parser.add_argument("--memory_loss_weight", type=float, default=0.01, help="Auxiliary loss weight for memory diversity and thought regularizers")
+
+    # External Persistent Shelf Bank (Host RAM / NVMe SSD non-parametric storage)
+    parser.add_argument("--use_external_shelf_bank", action=argparse.BooleanOptionalAction, default=False, help="Enable Host RAM non-parametric external shelf bank")
+    parser.add_argument("--external_bank_size", type=int, default=1_000_000, help="Maximum number of chunks/shelves to hold in Host RAM (1M ~= 64M tokens ~= 512MB RAM)")
+    parser.add_argument("--external_bank_top_k", type=int, default=4, help="Top-k shelves retrieved per query via neural cross-attention")
+    parser.add_argument("--external_bank_chunk_size", type=int, default=64, help="Chunk size in tokens per external shelf")
+    parser.add_argument("--external_bank_key_dim", type=int, default=64, help="Dimension of external landmark keys")
+    parser.add_argument("--external_bank_surprisal_write", action=argparse.BooleanOptionalAction, default=True, help="Dynamically encode and consolidate high-perplexity chunks into the shelf bank during training")
+    parser.add_argument("--external_bank_surprisal_threshold", type=float, default=4.5, help="Cross-entropy loss threshold in nats above which chunks are written to memory")
+    parser.add_argument("--external_bank_max_writes_per_step", type=int, default=8, help="Max surprising chunks to write per micro-batch")
+    parser.add_argument("--external_bank_prepopulate", type=int, default=20000, help="Initial number of dataset chunks to pre-populate into the bank before training starts (0 to skip)")
+    parser.add_argument("--external_bank_layers", type=str, default="3,7", help="Comma-separated layer indices for external retrieval (default '3,7' for sparse periodic memory, or 'all')")
+    parser.add_argument("--external_bank_stride", type=int, default=None, help="Window query stride for external retrieval (default: None = chunk_size)")
+    parser.add_argument("--external_bank_min_sim", type=float, default=0.68, help="Minimum top-1 cosine similarity threshold before attenuating external retrieval readout")
 
     args = parser.parse_args()
 
@@ -763,7 +939,23 @@ def main():
 
     # 2. Model configuration
     if ckpt and "config" in ckpt:
-        config_dict = ckpt["config"]
+        config_dict = ckpt["config"].copy()
+        if getattr(args, "use_external_shelf_bank", False):
+            config_dict["use_external_shelf_bank"] = True
+            config_dict["external_bank_top_k"] = getattr(args, "external_bank_top_k", 4)
+            config_dict["external_bank_key_dim"] = getattr(args, "external_bank_key_dim", 64)
+            config_dict["external_bank_chunk_size"] = getattr(args, "external_bank_chunk_size", 64)
+            config_dict["external_bank_stride"] = getattr(args, "external_bank_stride", None)
+            config_dict["external_bank_layers"] = getattr(args, "external_bank_layers", "3,7")
+            config_dict["external_bank_min_sim"] = getattr(args, "external_bank_min_sim", 0.68)
+            config_dict["memory_gate_bias"] = getattr(args, "memory_gate_bias", -2.0)
+        if getattr(args, "use_thought_blackboard", False) or getattr(args, "use_hierarchical_memory", False):
+            config_dict["use_hierarchical_memory"] = True
+            config_dict["memory_mode"] = getattr(args, "memory_mode", "thought")
+            config_dict["thought_slots"] = getattr(args, "thought_slots", 16)
+            config_dict["thought_dim"] = getattr(args, "thought_dim", 64)
+            config_dict["thought_delib_steps"] = getattr(args, "thought_delib_steps", 1)
+            config_dict["memory_abstract_layers"] = getattr(args, "memory_abstract_layers", 2)
         config = DyadicShelfConfig(**config_dict)
     else:
         config = DyadicShelfConfig(
@@ -791,12 +983,80 @@ def main():
             coherence_state_norm=bool(getattr(args, "coherence_state_norm", True)),
             use_unitary_drift=bool(getattr(args, "use_unitary_drift", False)),
             unitary_drift_mode=getattr(args, "unitary_drift_mode", "head"),
+            use_hierarchical_memory=bool(getattr(args, "use_hierarchical_memory", False) or getattr(args, "use_thought_blackboard", False)),
+            memory_mode=getattr(args, "memory_mode", "thought"),
+            memory_detailed_layers=int(getattr(args, "memory_detailed_layers", 0)),
+            memory_abstract_layers=int(getattr(args, "memory_abstract_layers", 2)),
+            holo_n_plates=int(getattr(args, "holo_n_plates", 256)),
+            holo_plate_dim=int(getattr(args, "holo_plate_dim", 64)),
+            hopfield_slots=int(getattr(args, "hopfield_slots", 128)),
+            hopfield_dim=int(getattr(args, "hopfield_dim", 64)),
+            hopfield_beta=float(getattr(args, "hopfield_beta", 12.0)),
+            thought_slots=int(getattr(args, "thought_slots", 16)),
+            thought_dim=int(getattr(args, "thought_dim", 64)),
+            thought_delib_steps=int(getattr(args, "thought_delib_steps", 1)),
+            memory_gate_bias=float(getattr(args, "memory_gate_bias", -2.0)),
+            memory_loss_weight=float(getattr(args, "memory_loss_weight", 0.01)),
+            use_external_shelf_bank=bool(getattr(args, "use_external_shelf_bank", False)),
+            external_bank_top_k=int(getattr(args, "external_bank_top_k", 4)),
+            external_bank_key_dim=int(getattr(args, "external_bank_key_dim", 64)),
+            external_bank_chunk_size=int(getattr(args, "external_bank_chunk_size", 64)),
+            external_bank_stride=getattr(args, "external_bank_stride", None),
+            external_bank_layers=getattr(args, "external_bank_layers", "3,7"),
+            external_bank_min_sim=float(getattr(args, "external_bank_min_sim", 0.68)),
         )
 
     model = DyadicShelfLM(config).to(args.device)
     if ckpt and "model_state_dict" in ckpt:
-        model.load_state_dict(ckpt["model_state_dict"])
-        print("[*] Loaded model weights from checkpoint.")
+        missing, unexpected = model.load_state_dict(ckpt["model_state_dict"], strict=False)
+        if missing:
+            print(f"[*] Resumed checkpoint with {len(missing)} newly initialized parameters: {missing[:5]}...")
+        else:
+            print("[*] Loaded model weights cleanly from checkpoint.")
+
+    if getattr(args, "compile", False) and hasattr(torch, "compile"):
+        try:
+            model = torch.compile(model)
+            print("[*] torch.compile() enabled on DyadicShelfLM.")
+        except Exception as e:
+            print(f"[!] Warning: torch.compile() failed ({e}); continuing uncompiled.")
+
+    # Initialize External Persistent Shelf Bank in Host RAM
+    shelf_bank = None
+    if config.use_external_shelf_bank:
+        from external_shelf_store import ExternalShelfBank
+        shelf_bank = ExternalShelfBank(
+            d_key=config.external_bank_key_dim,
+            chunk_size=config.external_bank_chunk_size,
+            max_shelves=args.external_bank_size,
+            device="cpu",
+            pin_memory=torch.cuda.is_available(),
+        )
+        cand_banks = [
+            os.path.join(args.checkpoint_dir, "shelf_bank_checkpoint.pt"),
+            os.path.join(args.checkpoint_dir, "shelf_bank_interrupt.pt"),
+            os.path.join(args.checkpoint_dir, "shelf_bank_final.pt"),
+        ]
+        if args.resume and os.path.exists(args.resume):
+            parent = os.path.dirname(args.resume)
+            resume_base = os.path.basename(args.resume)
+            resume_cands = []
+            if resume_base.endswith("_model.pt"):
+                tag = resume_base[:-len("_model.pt")]
+                resume_cands.append(os.path.join(parent, f"shelf_bank_{tag}.pt"))
+            resume_cands.extend([
+                os.path.join(parent, "shelf_bank_checkpoint.pt"),
+                os.path.join(parent, "shelf_bank_interrupt.pt"),
+                os.path.join(parent, "shelf_bank_final.pt"),
+            ])
+            cand_banks = list(dict.fromkeys(resume_cands + cand_banks))
+        for cb in cand_banks:
+            if os.path.exists(cb):
+                try:
+                    shelf_bank.load(cb)
+                    break
+                except Exception as e:
+                    print(f"[!] Warning: failed to load existing shelf bank from '{cb}': {e}")
 
     num_params = model.get_num_params()
     num_octaves = math.ceil(math.log2(args.seq_len))
@@ -810,6 +1070,8 @@ def main():
     print(f"[*] Local Engine:   DyadicPush with {num_octaves} octaves (1 to {1 << (num_octaves - 1)})")
     print(f"[*] Shelf Memory:   {num_chunks} chunks of size {args.chunk_size} | Top-{args.top_k} retrieval")
     print(f"[*] Landmark Space: {args.map_dim}-dim holographic dual-pooling (mean + max)")
+    if shelf_bank is not None:
+        print(f"[*] Ext Shelf Bank: Host RAM ring-buffer ({args.external_bank_size:,} max shelves, {shelf_bank.num_shelves:,} active)")
     print(f"[*] Device:         {args.device}")
     print("-" * 75)
 
@@ -820,7 +1082,12 @@ def main():
         {"params": decay_params, "weight_decay": args.weight_decay},
         {"params": no_decay_params, "weight_decay": 0.0},
     ]
-    optimizer = torch.optim.AdamW(optim_groups, lr=args.lr, betas=(0.9, 0.95), eps=1e-8)
+    try:
+        optimizer = torch.optim.AdamW(
+            optim_groups, lr=args.lr, betas=(0.9, 0.95), eps=1e-8, fused=args.device.startswith("cuda")
+        )
+    except TypeError:
+        optimizer = torch.optim.AdamW(optim_groups, lr=args.lr, betas=(0.9, 0.95), eps=1e-8)
     if ckpt and "optimizer_state_dict" in ckpt:
         try:
             optimizer.load_state_dict(ckpt["optimizer_state_dict"])
@@ -840,6 +1107,7 @@ def main():
             config=config,
             tok_data=tok_data,
             ckpt=ckpt,
+            shelf_bank=shelf_bank,
         )
     else:
         # Legacy single text file mode
@@ -855,6 +1123,15 @@ def main():
         train_tokens = all_tokens[:n_train]
         val_tokens = all_tokens[n_train:]
         print(f"[*] Train tokens: {len(train_tokens):,} | Val tokens: {len(val_tokens):,}")
+
+        # Pre-populate external shelf bank if requested and currently empty
+        if shelf_bank is not None and shelf_bank.num_shelves == 0 and getattr(args, "external_bank_prepopulate", 0) > 0:
+            prepopulate_shelf_bank_from_tokens(
+                train_tokens,
+                shelf_bank,
+                num_chunks=args.external_bank_prepopulate,
+                chunk_size=getattr(args, "external_bank_chunk_size", 64),
+            )
 
         use_amp = (not args.no_amp) and args.device.startswith("cuda")
         try:
@@ -883,17 +1160,28 @@ def main():
                 except Exception:
                     autocast_ctx = torch.cuda.amp.autocast(dtype=torch.float16)
                 with autocast_ctx:
-                    _, loss = model(x, y)
+                    _, loss = model(x, y, shelf_bank=shelf_bank)
                 scaler.scale(loss).backward()
                 scaler.unscale_(optimizer)
                 torch.nn.utils.clip_grad_norm_(model.parameters(), args.grad_clip)
                 scaler.step(optimizer)
                 scaler.update()
             else:
-                _, loss = model(x, y)
+                _, loss = model(x, y, shelf_bank=shelf_bank)
                 loss.backward()
                 torch.nn.utils.clip_grad_norm_(model.parameters(), args.grad_clip)
                 optimizer.step()
+
+            if shelf_bank is not None and getattr(args, "external_bank_surprisal_write", True) and getattr(model, "last_chunk_losses", None) is not None:
+                from external_shelf_store import consolidate_surprisal_chunks
+                consolidate_surprisal_chunks(
+                    tokens=x,
+                    chunk_losses=model.last_chunk_losses,
+                    shelf_bank=shelf_bank,
+                    surprisal_threshold=getattr(args, "external_bank_surprisal_threshold", 4.5),
+                    max_chunks_per_step=getattr(args, "external_bank_max_writes_per_step", 8),
+                    chunk_size=getattr(args, "external_bank_chunk_size", 64),
+                )
 
             step_dt = (time.time() - step_t0) * 1000.0  # ms
             tokens_per_sec = (args.batch_size * args.seq_len) / max(step_dt / 1000.0, 1e-6)
@@ -904,6 +1192,15 @@ def main():
                 if config.use_coherence_kernel:
                     c_stats = model.get_coherence_stats()
                     c_str = f" | GateAttn: {c_stats.get('gate_attn_mean', 0.0):.3f} | GateMLP: {c_stats.get('gate_mlp_mean', 0.0):.3f} | WriteL1: {c_stats.get('write_l1', 0.0):.4f}"
+                m_str = ""
+                if config.use_hierarchical_memory:
+                    m_stats = model.get_memory_stats()
+                    g_means = [v for k, v in m_stats.items() if k.endswith("_gate_mean")]
+                    avg_gate = sum(g_means) / max(len(g_means), 1)
+                    m_str = f" | MemGate: {avg_gate*100:.1f}%"
+                e_str = ""
+                if shelf_bank is not None:
+                    e_str = f" | ExtShelves: {shelf_bank.num_shelves:,}"
                 print(
                     f"Step {step:5d}/{args.max_steps} | "
                     f"Loss: {loss.item():.4f} | "
@@ -912,6 +1209,8 @@ def main():
                     f"Throughput: {tokens_per_sec:7.1f} tok/s | "
                     f"VRAM: {vram_mb:.0f} MB"
                     f"{c_str}"
+                    f"{m_str}"
+                    f"{e_str}"
                 )
 
             if step % args.eval_interval == 0 or step == args.max_steps:
@@ -923,6 +1222,7 @@ def main():
                     args.device,
                     num_batches=15,
                     use_amp=use_amp,
+                    shelf_bank=shelf_bank,
                 )
                 print("*" * 75)
                 print(f"[EVAL @ Step {step}] Val Loss: {val_loss:.4f} nats/token | Perplexity: {perplexity:.2f}")
@@ -944,6 +1244,8 @@ def main():
                             "args": vars(args),
                         },
                     )
+                    if shelf_bank is not None:
+                        shelf_bank.save(os.path.join(args.checkpoint_dir, "shelf_bank_best.pt"))
                     print(f"[*] Saved new best checkpoint to '{best_ckpt_path}'")
                 print("*" * 75)
 
@@ -953,7 +1255,7 @@ def main():
                     prompt_tokens = torch.tensor(
                         [tokenizer.encode(args.sample_prompt)], dtype=torch.long, device=args.device
                     )
-                    gen_tokens = model.generate(prompt_tokens, max_new_tokens=64, temperature=0.8, top_p=0.9)[0].tolist()
+                    gen_tokens = model.generate(prompt_tokens, max_new_tokens=64, temperature=0.8, top_p=0.9, shelf_bank=shelf_bank)[0].tolist()
                     generated_text = tokenizer.decode(gen_tokens)
                     print("-" * 75)
                     print(f"[SAMPLE GENERATION @ Step {step}]")
@@ -984,6 +1286,8 @@ def main():
                 "args": vars(args),
             },
         )
+        if shelf_bank is not None:
+            shelf_bank.save(os.path.join(args.checkpoint_dir, "shelf_bank_final.pt"))
         print(f"[*] Saved final checkpoint to '{final_ckpt_path}'")
         print("=" * 75)
 

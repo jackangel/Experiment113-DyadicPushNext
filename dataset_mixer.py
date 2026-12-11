@@ -205,6 +205,61 @@ def write_completed_log(path: str, entries: List[dict], step: int):
     os.replace(tmp, path)
 
 
+def load_positions_log(path: str) -> Optional[Tuple[int, Dict[str, dict]]]:
+    """
+    Read the granular parquet file positions log.
+    Returns (committed_step, positions_dict) or None if absent/corrupt.
+    """
+    if not os.path.exists(path):
+        return None
+    try:
+        with open(path, "r", encoding="utf-8") as f:
+            obj = json.load(f)
+        if not isinstance(obj, dict) or "committed_step" not in obj or "positions" not in obj:
+            raise ValueError("schema mismatch")
+        return obj["committed_step"], obj["positions"]
+    except Exception as e:
+        print(f"[!] Parquet positions log '{path}' is unreadable ({e}); treating as empty.")
+        return None
+
+
+def write_positions_log(path: str, positions: Dict[str, dict], step: int):
+    """Atomic write (tmp + fsync + os.replace) of parquet positions log."""
+    obj = {
+        "version": LOG_VERSION,
+        "committed_step": int(step),
+        "positions": {k: dict(v) for k, v in positions.items()},
+    }
+    tmp = path + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(obj, f, indent=1)
+        f.flush()
+        os.fsync(f.fileno())
+    os.replace(tmp, path)
+
+
+def reconcile_positions(args, ckpt: Optional[dict], pos_log_path: str) -> Dict[str, dict]:
+    """
+    Decide the parquet file positions at startup. Checkpoint is authoritative;
+    the log mirrors it. Returns a dict {dataset_name: position_dict}.
+    """
+    if getattr(args, "reset_completed", False):
+        return {}
+    pos_log = load_positions_log(pos_log_path)
+    if ckpt is None:
+        return {}
+    ck_step = int(ckpt.get("step", ckpt.get("global_step", 0)))
+    ck_pos = ckpt.get("parquet_positions")
+    if isinstance(ck_pos, dict):
+        if pos_log is None or pos_log[0] != ck_step:
+            write_positions_log(pos_log_path, ck_pos, ck_step)
+        return dict(ck_pos)
+    if pos_log is not None and pos_log[0] == ck_step:
+        print(f"[*] Checkpoint has no embedded positions; using log '{pos_log_path}' (step {ck_step}).")
+        return dict(pos_log[1])
+    return {}
+
+
 def reconcile_completed(args, ckpt: Optional[dict], log_path: str) -> List[dict]:
     """
     Decide the completed-files list at startup. Checkpoint is authoritative;
@@ -242,19 +297,21 @@ def reconcile_completed(args, ckpt: Optional[dict], log_path: str) -> List[dict]
 
 
 class _Chunk:
-    __slots__ = ("dataset", "key", "arr", "last", "file_tokens")
+    __slots__ = ("dataset", "key", "arr", "last", "file_tokens", "pos")
 
-    def __init__(self, dataset: str, key: Tuple[str, int, int], arr: np.ndarray, last: bool, file_tokens: int):
+    def __init__(self, dataset: str, key: Tuple[str, int, int], arr: np.ndarray, last: bool, file_tokens: int, pos: Tuple[int, int]):
         self.dataset = dataset
         self.key = key
         self.arr = arr
         self.last = last
         self.file_tokens = file_tokens
+        self.pos = pos  # (row_index, token_index_in_row) at end of chunk
 
 
-def iter_file_chunks(path: str, column: str, enc, chunk_len: int):
+def iter_file_chunks(path: str, column: str, enc, chunk_len: int, start_row: int = 0, start_tok: int = 0):
     """
-    Stream one parquet file -> (uint16/uint32 array, is_last).
+    Stream one parquet file -> (uint16/uint32 array, is_last, (next_row, next_tok)).
+    Supports fast seeking to (start_row, start_tok) without decoding earlier rows.
     Chunks never span files; the final chunk is held back to be flagged last.
     Documents are separated by enc.eot_token.
     """
@@ -267,33 +324,99 @@ def iter_file_chunks(path: str, column: str, enc, chunk_len: int):
         names = pf.schema_arrow.names
         if column not in names:
             raise KeyError(f"column '{column}' not found (available: {names})")
-        buf = np.empty(0, dtype=dtype)
+
+        start_rg = 0
+        cur_row = 0
+        if start_row > 0:
+            cum = 0
+            for i in range(pf.num_row_groups):
+                rg_rows = pf.metadata.row_group(i).num_rows
+                if cum + rg_rows > start_row:
+                    start_rg = i
+                    cur_row = cum
+                    break
+                cum += rg_rows
+            else:
+                cur_row = cum
+
+        buf_list = []
+        row_spans = []  # [[row_idx, start_tok_in_row, num_tokens]]
         held = None
-        for batch in pf.iter_batches(batch_size=500, columns=[column]):
-            for text in batch.column(0).to_pylist():
-                if text is None:
+
+        if cur_row < pf.metadata.num_rows:
+            batch_iter = pf.iter_batches(
+                batch_size=500,
+                row_groups=range(start_rg, pf.num_row_groups),
+                columns=[column],
+            )
+            for batch in batch_iter:
+                batch_len = len(batch)
+                if cur_row + batch_len <= start_row:
+                    cur_row += batch_len
                     continue
-                if hasattr(enc, "encode_ordinary"):
-                    encoded = enc.encode_ordinary(str(text))
-                else:
-                    encoded = enc.encode(str(text))
-                ids = np.asarray(encoded + [eot], dtype=dtype)
-                buf = ids if buf.size == 0 else np.concatenate([buf, ids])
-                pos = 0
-                while buf.size - pos >= chunk_len:
-                    arr = buf[pos : pos + chunk_len].copy()
-                    pos += chunk_len
-                    if held is not None:
-                        yield held, False
-                    held = arr
-                if pos:
-                    buf = buf[pos:].copy()
-        if buf.size:
+                slice_offset = 0
+                if cur_row < start_row:
+                    slice_offset = start_row - cur_row
+                    cur_row = start_row
+
+                pylist = batch.column(0).to_pylist()
+                for idx in range(slice_offset, batch_len):
+                    text = pylist[idx]
+                    this_row = cur_row
+                    cur_row += 1
+                    if text is None:
+                        continue
+                    if hasattr(enc, "encode_ordinary"):
+                        encoded = enc.encode_ordinary(str(text))
+                    else:
+                        encoded = enc.encode(str(text))
+                    ids = np.asarray(encoded + [eot], dtype=dtype)
+                    if this_row == start_row and start_tok > 0:
+                        if start_tok < len(ids):
+                            ids = ids[start_tok:]
+                            row_spans.append([this_row, start_tok, len(ids)])
+                            buf_list.append(ids)
+                    else:
+                        row_spans.append([this_row, 0, len(ids)])
+                        buf_list.append(ids)
+
+                    buf_total = sum(len(b) for b in buf_list)
+                    while buf_total >= chunk_len:
+                        full_buf = np.concatenate(buf_list)
+                        arr = full_buf[:chunk_len].copy()
+                        rem = full_buf[chunk_len:]
+                        buf_list = [rem] if len(rem) > 0 else []
+                        buf_total = len(rem)
+
+                        needed = chunk_len
+                        while row_spans and needed > 0:
+                            r = row_spans[0]
+                            if r[2] <= needed:
+                                needed -= r[2]
+                                row_spans.pop(0)
+                            else:
+                                r[1] += needed
+                                r[2] -= needed
+                                needed = 0
+
+                        if row_spans:
+                            next_pos = (row_spans[0][0], row_spans[0][1])
+                        else:
+                            next_pos = (cur_row, 0)
+
+                        if held is not None:
+                            yield held[0], False, held[1]
+                        held = (arr, next_pos)
+
+        if buf_list and sum(len(b) for b in buf_list) > 0:
+            final_arr = np.concatenate(buf_list)
+            next_pos = (cur_row, 0)
             if held is not None:
-                yield held, False
-            held = buf
+                yield held[0], False, held[1]
+            held = (final_arr, next_pos)
+
         if held is not None:
-            yield held, True
+            yield held[0], True, held[1]
     finally:
         close = getattr(pf, "close", None)
         if close:
@@ -318,6 +441,7 @@ class DatasetMixer:
         ledger: Ledger,
         seed: int = 1337,
         lookahead: int = MIX_LOOKAHEAD,
+        positions: Optional[Dict[str, dict]] = None,
     ):
         self.enc = enc
         self.seq_len = seq_len
@@ -331,6 +455,8 @@ class DatasetMixer:
         self.tokens_sampled, self.chunks_sampled, self.batches_sampled = {}, {}, {}
         self.active, self.dropped = [], []
         self._cur = None
+        self.positions: Dict[str, dict] = dict(positions) if positions else {}
+        self._committed_positions: Dict[str, dict] = dict(self.positions)
 
         shuf = random.Random(seed)
         for name, path, w in specs:
@@ -348,6 +474,30 @@ class DatasetMixer:
                     skipped += 1
                 else:
                     todo.append((fp, key))
+
+            # If there is a saved resume position for this dataset, ensure that file is at the front of todo
+            if name in self.positions:
+                pos_info = self.positions[name]
+                target_path = pos_info.get("path")
+                if target_path:
+                    norm_target = os.path.normcase(os.path.abspath(target_path))
+                    found_idx = None
+                    for idx, (fp, k) in enumerate(todo):
+                        if os.path.normcase(os.path.abspath(fp)) == norm_target:
+                            found_idx = idx
+                            break
+                    if found_idx is not None:
+                        item = todo[found_idx]
+                        del todo[found_idx]
+                        todo.appendleft(item)
+                        print(
+                            f"[*] Dataset '{name}': resuming in-progress file '{os.path.basename(target_path)}' "
+                            f"at row {pos_info.get('row', 0):,}, tok {pos_info.get('tok', 0):,}."
+                        )
+                    else:
+                        # File was already completed or no longer in todo
+                        del self.positions[name]
+
             self.files_total[name], self.files_skipped[name] = len(found), skipped
             if not todo:
                 why = (
@@ -376,11 +526,31 @@ class DatasetMixer:
                 if not self.files[ds]:
                     return
                 path, key = self.files[ds].popleft()
-                self.cur[ds] = {"path": path, "key": key, "tokens": 0, "any": False}
-                self.gens[ds] = iter_file_chunks(path, self.cols[ds], self.enc, self.chunk_len)
+                start_row, start_tok = 0, 0
+                if ds in self.positions:
+                    norm_pos_path = os.path.normcase(os.path.abspath(self.positions[ds].get("path", "")))
+                    if norm_pos_path == os.path.normcase(os.path.abspath(path)):
+                        start_row = int(self.positions[ds].get("row", 0))
+                        start_tok = int(self.positions[ds].get("tok", 0))
+                self.cur[ds] = {
+                    "path": path,
+                    "key": key,
+                    "tokens": 0,
+                    "any": False,
+                    "start_row": start_row,
+                    "start_tok": start_tok,
+                }
+                self.gens[ds] = iter_file_chunks(
+                    path,
+                    self.cols[ds],
+                    self.enc,
+                    self.chunk_len,
+                    start_row=start_row,
+                    start_tok=start_tok,
+                )
             info = self.cur[ds]
             try:
-                arr, last = next(self.gens[ds])
+                arr, last, pos = next(self.gens[ds])
             except StopIteration:
                 self.gens[ds] = None
                 if not info["any"]:
@@ -396,7 +566,7 @@ class DatasetMixer:
                 self.ledger.read.add(info["key"])
             info["any"] = True
             info["tokens"] += len(arr)
-            q.append(_Chunk(ds, info["key"], arr, last, info["tokens"] if last else 0))
+            q.append(_Chunk(ds, info["key"], arr, last, info["tokens"] if last else 0, pos))
             if last:
                 self.gens[ds] = None
 
@@ -424,6 +594,24 @@ class DatasetMixer:
         self._cur = None
         if ch.last:
             self.ledger.consume(ch.key, ch.dataset, ch.file_tokens)
+            if ch.dataset in self.positions:
+                del self.positions[ch.dataset]
+        else:
+            self.positions[ch.dataset] = {
+                "path": ch.key[0],
+                "size": ch.key[1],
+                "mtime_ns": ch.key[2],
+                "row": ch.pos[0],
+                "tok": ch.pos[1],
+            }
+
+    def commit_positions(self):
+        """Mark current positions as committed (aligned with optimizer step)."""
+        self._committed_positions = {k: dict(v) for k, v in self.positions.items()}
+
+    def get_positions(self) -> Dict[str, dict]:
+        """Return committed positions matching the last applied optimizer step."""
+        return {k: dict(v) for k, v in self._committed_positions.items()}
 
     def next_window(self, seq_len: Optional[int] = None) -> Optional[Tuple[np.ndarray, str]]:
         """-> (array of seq_len+1 tokens, dataset) or None when all data is consumed."""

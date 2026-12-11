@@ -136,7 +136,7 @@ class HeldOutEval:
         return list(self.buffers.keys())
 
     @torch.no_grad()
-    def eval_loss(self, model, device: str, batch_size: int = 8, batches_per_ds: int = 4) -> Tuple[float, float, Dict[str, float]]:
+    def eval_loss(self, model, device: str, batch_size: int = 8, batches_per_ds: int = 4, shelf_bank=None) -> Tuple[float, float, Dict[str, float]]:
         """
         Mean cross-entropy (nats/token) over sampled windows, per dataset and pooled.
         Windows are drawn uniformly at random (fresh sample each call, seeded rng).
@@ -158,7 +158,7 @@ class HeldOutEval:
                 a = torch.from_numpy(ws.astype(np.int64))
                 x = a[:, :-1].contiguous().to(device)
                 y = a[:, 1:].contiguous().to(device)
-                _, loss = model(x, y)
+                _, loss = model(x, y, shelf_bank=shelf_bank)
                 losses.append(loss.item())
             m = float(np.mean(losses)) if losses else float("nan")
             per_ds[name] = m
